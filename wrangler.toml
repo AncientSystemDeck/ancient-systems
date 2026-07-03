@@ -1,0 +1,35 @@
+# wrangler.toml — Ancient Systems Proxy Worker
+# https://developers.cloudflare.com/workers/wrangler/configuration/
+
+name            = "ancient-systems-proxy"
+main            = "src/index.ts"
+compatibility_date = "2024-11-01"
+
+# Worker settings
+workers_dev  = true
+minify       = true
+
+# ── Non-secret environment variables ──────────────────────────────────────
+# Secrets (API keys, tokens) are stored in Cloudflare's vault via:
+#   wrangler secret put <SECRET_NAME>
+# They are NOT listed here. See README.md for the full list.
+
+[vars]
+ALLOWED_ORIGIN     = "https://ancient-systems.pplx.app"
+CLINIKO_SHARD      = "uk1"
+GOCARDLESS_INSTITUTION_ID = "METTLE_NWBKGB2L"
+
+# ── Build ──────────────────────────────────────────────────────────────────
+[build]
+command = ""  # Wrangler bundles TypeScript automatically via esbuild
+
+# ── Observability ──────────────────────────────────────────────────────────
+[observability]
+enabled = true
+
+# ── Environments ───────────────────────────────────────────────────────────
+# Uncomment and configure if you need staging/production split:
+#
+# [env.staging]
+# name = "ancient-systems-proxy-staging"
+# vars = { ALLOWED_ORIGIN = "http://localhost:5173" }

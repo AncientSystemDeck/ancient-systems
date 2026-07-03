@@ -1,0 +1,239 @@
+name: Deploy — Ancient Systems Proxy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+# One concurrent deployment at a time.
+# PRs queue; a new push to main cancels any in-progress main deploy.
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "20"
+  WORKER_NAME: ancient-systems-proxy
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 1 — TEST
+  # Runs on every push (main) and every PR.
+  # Mocks Upstash Redis and upstream APIs; verifies token exchange flows.
+  # ─────────────────────────────────────────────────────────────────────────
+  test:
+    name: Test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Inject *test* values — these are fake credentials used only inside
+      # the Vitest environment. Real secrets are never used in the test job.
+      - name: Run tests
+        run: npm test -- --reporter=verbose
+        env:
+          # ── Fake credentials — safe to commit these values ──────────────
+          CLINIKO_API_KEY:        test-cliniko-key-abc123
+          CLINIKO_SHARD:          uk1
+          GMAIL_CLIENT_ID:        test-client-id.apps.googleusercontent.com
+          GMAIL_CLIENT_SECRET:    test-client-secret
+          GMAIL_REFRESH_TOKEN:    test-refresh-token
+          GOCARDLESS_SECRET_ID:   test-gc-secret-id
+          GOCARDLESS_SECRET_KEY:  test-gc-secret-key
+          UPSTASH_REDIS_URL:      https://test-redis.upstash.io
+          UPSTASH_REDIS_TOKEN:    test-redis-token
+          PROXY_HMAC_SECRET:      0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          ALLOWED_ORIGIN:         https://ancient-systems.pplx.app
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: coverage/
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 2 — DEPLOY
+  # Runs only on push to main, after tests pass.
+  # Injects real secrets from GitHub Secrets → Wrangler → CF Worker env vars.
+  # ─────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Cloudflare Workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # Explicit permission — allows the job to write a deployment summary
+    # to the GitHub step summary and to post a GitHub Deployment status.
+    permissions:
+      contents: read
+      deployments: write
+
+    outputs:
+      deployed_at:   ${{ steps.deploy.outputs.deployed_at }}
+      worker_url:    ${{ steps.deploy.outputs.worker_url }}
+      deploy_status: ${{ steps.deploy.outputs.deploy_status }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # ── TypeScript compile check (no emit) ───────────────────────────────
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      # ── Deploy via Wrangler ──────────────────────────────────────────────
+      # Wrangler reads secrets from the CF account linked by CLOUDFLARE_API_TOKEN.
+      # The env vars below are injected as Wrangler *vars* (non-secret config).
+      # Secrets (API keys, tokens) are pre-uploaded to Cloudflare via:
+      #   wrangler secret put <NAME>
+      # and are NOT passed through GitHub Actions — they live in CF's vault.
+      - name: Deploy Worker
+        id: deploy
+        run: |
+          DEPLOY_OUTPUT=$(npx wrangler deploy \
+            --name "${{ env.WORKER_NAME }}" \
+            --compatibility-date "2026-01-01" \
+            2>&1)
+
+          echo "$DEPLOY_OUTPUT"
+
+          # Extract the deployed URL from wrangler output
+          WORKER_URL=$(echo "$DEPLOY_OUTPUT" | grep -oP 'https://[^\s]+\.workers\.dev' | head -1)
+          if [ -z "$WORKER_URL" ]; then
+            WORKER_URL="https://${{ env.WORKER_NAME }}.${{ secrets.CF_ACCOUNT_SUBDOMAIN }}.workers.dev"
+          fi
+
+          DEPLOYED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          echo "worker_url=$WORKER_URL"     >> "$GITHUB_OUTPUT"
+          echo "deployed_at=$DEPLOYED_AT"   >> "$GITHUB_OUTPUT"
+          echo "deploy_status=success"      >> "$GITHUB_OUTPUT"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # Non-secret Worker vars injected via wrangler.toml [vars] —
+          # these are safe to pass as env vars (not credentials).
+          ALLOWED_ORIGIN: https://ancient-systems.pplx.app
+          CLINIKO_SHARD:  uk1
+
+      # ── Health check — hit /api/init after deploy ────────────────────────
+      - name: Post-deploy health check
+        id: healthcheck
+        run: |
+          URL="${{ steps.deploy.outputs.worker_url }}/api/init"
+          echo "Checking $URL"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Origin: https://ancient-systems.pplx.app" \
+            --max-time 10 \
+            "$URL")
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          if [ "$STATUS" != "200" ]; then
+            echo "::warning::Health check returned HTTP $STATUS (expected 200)"
+          else
+            echo "Health check passed — HTTP $STATUS"
+          fi
+
+      # ── GitHub Step Summary ───────────────────────────────────────────────
+      - name: Write deployment summary
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" << EOF
+          ## 🚀 Ancient Systems Proxy — Deployment Summary
+
+          | Field            | Value |
+          |------------------|-------|
+          | **Status**       | ${{ steps.deploy.outputs.deploy_status == 'success' && '✅ Deployed' || '❌ Failed' }} |
+          | **Worker URL**   | ${{ steps.deploy.outputs.worker_url }} |
+          | **Deployed at**  | ${{ steps.deploy.outputs.deployed_at }} |
+          | **Commit**       | [\`${{ github.sha }}\`](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}) |
+          | **Author**       | ${{ github.actor }} |
+          | **Health check** | HTTP ${{ steps.healthcheck.outputs.status }} |
+
+          ### Changed files
+          \`\`\`
+          ${{ github.event.head_commit.message }}
+          \`\`\`
+          EOF
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # JOB 3 — NOTIFY
+  # Posts a deployment summary to Slack.
+  # Runs after deploy (success or failure). Never blocks the deploy itself.
+  # ─────────────────────────────────────────────────────────────────────────
+  notify:
+    name: Slack notification
+    runs-on: ubuntu-latest
+    needs: [test, deploy]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout (for notify script)
+        uses: actions/checkout@v4
+
+      - name: Resolve job outcome
+        id: outcome
+        run: |
+          TEST_RESULT="${{ needs.test.result }}"
+          DEPLOY_RESULT="${{ needs.deploy.result }}"
+
+          if [ "$DEPLOY_RESULT" = "success" ]; then
+            echo "status=success"  >> "$GITHUB_OUTPUT"
+            echo "emoji=✅"        >> "$GITHUB_OUTPUT"
+            echo "color=#437A22"   >> "$GITHUB_OUTPUT"
+            echo "headline=Deployed successfully" >> "$GITHUB_OUTPUT"
+          elif [ "$TEST_RESULT" = "failure" ]; then
+            echo "status=failed"   >> "$GITHUB_OUTPUT"
+            echo "emoji=🔴"        >> "$GITHUB_OUTPUT"
+            echo "color=#A12C7B"   >> "$GITHUB_OUTPUT"
+            echo "headline=Tests failed — deploy skipped" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failed"   >> "$GITHUB_OUTPUT"
+            echo "emoji=⚠️"        >> "$GITHUB_OUTPUT"
+            echo "color=#964219"   >> "$GITHUB_OUTPUT"
+            echo "headline=Deploy failed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post to Slack
+        run: node scripts/slack-notify.mjs
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # Deployment metadata
+          DEPLOY_STATUS:    ${{ steps.outcome.outputs.status }}
+          DEPLOY_EMOJI:     ${{ steps.outcome.outputs.emoji }}
+          DEPLOY_COLOR:     ${{ steps.outcome.outputs.color }}
+          DEPLOY_HEADLINE:  ${{ steps.outcome.outputs.headline }}
+          WORKER_URL:       ${{ needs.deploy.outputs.worker_url }}
+          DEPLOYED_AT:      ${{ needs.deploy.outputs.deployed_at }}
+          COMMIT_SHA:       ${{ github.sha }}
+          COMMIT_MSG:       ${{ github.event.head_commit.message }}
+          COMMIT_URL:       ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          ACTOR:            ${{ github.actor }}
+          REPO:             ${{ github.repository }}
+          RUN_URL:          ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEALTH_STATUS:    ${{ needs.deploy.outputs.health_status }}

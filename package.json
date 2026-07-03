@@ -1,0 +1,30 @@
+{
+  "name": "ancient-systems-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers serverless proxy for the Ancient Systems app",
+  "type": "module",
+  "scripts": {
+    "test":          "vitest run",
+    "test:watch":    "vitest",
+    "test:coverage": "vitest run --coverage",
+    "dev":           "wrangler dev",
+    "deploy":        "wrangler deploy",
+    "secret:cliniko":    "wrangler secret put CLINIKO_API_KEY",
+    "secret:gmail-id":   "wrangler secret put GMAIL_CLIENT_ID",
+    "secret:gmail-sec":  "wrangler secret put GMAIL_CLIENT_SECRET",
+    "secret:gmail-ref":  "wrangler secret put GMAIL_REFRESH_TOKEN",
+    "secret:gc-id":      "wrangler secret put GOCARDLESS_SECRET_ID",
+    "secret:gc-key":     "wrangler secret put GOCARDLESS_SECRET_KEY",
+    "secret:redis-url":  "wrangler secret put UPSTASH_REDIS_URL",
+    "secret:redis-tok":  "wrangler secret put UPSTASH_REDIS_TOKEN",
+    "secret:hmac":       "wrangler secret put PROXY_HMAC_SECRET"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250703.0",
+    "@vitest/coverage-v8":       "^2.0.0",
+    "typescript":                "^5.5.0",
+    "vitest":                    "^2.0.0",
+    "wrangler":                  "^3.60.0"
+  }
+}
