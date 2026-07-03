@@ -126,7 +126,9 @@ export async function readCache<T>(
   const pipe = redis.pipeline();
   pipe.get(key);
   pipe.ttl(key);
-  const [[, rawValue], [, rawTtl]] = await pipe.exec();
+  const results = await pipe.exec();
+  const [, rawValue] = results?.[0] ?? [null, null];
+  const [, rawTtl] = results?.[1] ?? [null, null];
 
   if (rawValue == null) return null;
 
